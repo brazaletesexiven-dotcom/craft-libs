@@ -990,6 +990,10 @@ pub struct PrintDialog<'a> {
     /// How the dialog is arranged.
     #[prop]
     layout: PrintLayout,
+    /// Compact section layout with the driver action and Done, Print, Cancel in the footer.
+    /// Only affects `PrintLayout::Sections` in print mode.
+    #[prop]
+    compact_sections: bool,
     /// Binds the shown section, with [`PrintLayout::Sections`].
     #[prop]
     section: Option<Bind<'a, String>>,
@@ -1103,6 +1107,7 @@ impl<'a> PrintDialog<'a> {
             message: None,
             title: None,
             layout: PrintLayout::default(),
+            compact_sections: false,
             section: None,
             presets: None,
             header: &[],
@@ -1140,6 +1145,7 @@ impl<'a> PrintDialog<'a> {
             message,
             title,
             layout,
+            compact_sections,
             mut section,
             presets,
             header,
@@ -1160,6 +1166,7 @@ impl<'a> PrintDialog<'a> {
         let words = env.words::<PrintDialogWords>();
         let editor = mode == PrintMode::PresetEditor;
         let document = layout == PrintLayout::Document;
+        let compact = compact_sections && layout == PrintLayout::Sections && !editor;
         let grayscale = matches!(settings.reborrow().get(), Some(Mixed::Same(Settings { grayscale: true, .. })));
         let to_file = matches!(settings.reborrow().get(), Some(Mixed::Same(Settings { destination: Destination::File, .. })));
         let title = title.unwrap_or_else(|| if document { words.title_document.clone() } else { words.title.clone() });
@@ -1174,7 +1181,11 @@ impl<'a> PrintDialog<'a> {
         let titles: Vec<String> = sections.iter().map(|section| section.title.as_str().to_owned()).collect();
         let mut form = FormDialog::new(title, fields).ok_label(ok).ok_enabled(editor || (ready && !busy)).accept_stays_open(hold_ok).answers(answers);
         if !editor && !document {
-            form = form.extra_buttons([FooterButton::new(words.done.clone(), DialogRole::Other).stays_open(true).enabled(!ok_waits)]);
+            let done = FooterButton::new(words.done.clone(), DialogRole::Other).stays_open(true).enabled(!ok_waits);
+            form = form.extra_buttons([if compact { done.start_place(0) } else { done }]);
+        }
+        if compact {
+            form = form.button_places(1, 2);
         }
         if let Some(opened) = opened {
             form = form.opened(opened);
@@ -1189,6 +1200,19 @@ impl<'a> PrintDialog<'a> {
         let mut preview_step = None;
         let mut printer_chosen = None;
         let mut turned = None;
+        let footer_setup = std::cell::Cell::new(false);
+        if compact && driver != DriverControls::None {
+            let queue =
+                matches!(settings.reborrow().get(), Some(Mixed::Same(Settings { destination: Destination::Printer(name), .. })) if !name.is_empty());
+            let label = env.words::<PrintWords>().setup.clone();
+            let setup_pressed = &footer_setup;
+            form = form.footer_extra(move |ui| {
+                let button = Button::new(label.clone()).id_salt("setup").enabled(queue && !busy && !discovering).show(ui);
+                if clicked(&button) && !craft_ui::runtime::measure::active(ui.ctx()) {
+                    setup_pressed.set(true);
+                }
+            });
+        }
         let shown = form.show(ui, |ui, form, values| {
             moved = EditEvents::new();
             refresh = false;
@@ -1380,8 +1404,14 @@ impl<'a> PrintDialog<'a> {
                             });
                         }
                         PrintLayout::Sections => {
-                            let mut preview =
-                                |ui: &mut Ui| preview_room(ui, &words, sheet, message.as_ref(), &mut index_bind, &mut moved, &mut stepped);
+                            let mut preview = |ui: &mut Ui| {
+                                ui.scope(|ui| {
+                                    if compact {
+                                        ui.set_max_width(env.tokens.size.plot.width * 0.8);
+                                    }
+                                    preview_room(ui, &words, sheet, message.as_ref(), &mut index_bind, &mut moved, &mut stepped);
+                                });
+                            };
                             Stack::new().show(ui, |ui, _| {
                                 FieldGroup::new(words.title.clone()).show(ui, |ui, _| {
                                     if let Some(presets) = &presets {
@@ -1389,7 +1419,7 @@ impl<'a> PrintDialog<'a> {
                                     }
                                     let panel = PrintPanel::new(settings.reborrowed(), printers)
                                         .layout(PrintPanelLayout::PrinterOnly)
-                                        .driver(driver)
+                                        .driver(if compact { DriverControls::None } else { driver })
                                         .discovering(discovering)
                                         .busy(busy)
                                         .joined(true)
@@ -1459,7 +1489,7 @@ impl<'a> PrintDialog<'a> {
             requests: shown.requests,
             presets: preset_events,
             sheet: stepped,
-            setup,
+            setup: setup || footer_setup.get(),
             turned,
             paper_px,
             preview_step,
@@ -1518,6 +1548,7 @@ pub struct HostedPrint {
     requests: HostRequests,
     json_form: Option<Box<JsonForm>>,
     layout: PrintLayout,
+    compact_sections: bool,
     mode: PrintMode,
     header: Vec<Param>,
     check_name: Option<Box<NameFn>>,
@@ -1569,6 +1600,7 @@ impl HostedPrint {
             requests: HostRequests::new(),
             json_form: None,
             layout: PrintLayout::default(),
+            compact_sections: false,
             mode: PrintMode::default(),
             header: Vec::new(),
             check_name: None,
@@ -1747,6 +1779,13 @@ impl HostedPrint {
     #[must_use]
     pub fn layout(mut self, layout: PrintLayout) -> Self {
         self.layout = layout;
+        self
+    }
+
+    /// Opts into the compact presentation of the sections layout without changing job settings.
+    #[must_use]
+    pub fn compact_sections(mut self, on: bool) -> Self {
+        self.compact_sections = on;
         self
     }
 
@@ -1930,6 +1969,7 @@ impl StackDialog for HostedPrint {
             .ready(ready)
             .answers(answers)
             .layout(self.layout)
+            .compact_sections(self.compact_sections)
             .mode(self.mode)
             .header(&self.header)
             .driver(self.driver)
@@ -2161,10 +2201,14 @@ impl StackDialog for HostedPrint {
                 self.preset_events.push(NamedPresetEvent::Apply(key));
             }
             _ => {
-                let section =
-                    self.sections.iter().find(|section| section.params.iter().any(|param| param.key == field || param.unit_key() == Some(field)));
-                let section = section.ok_or_else(|| FieldRefusal::Unknown.message(field))?;
-                return self.requests.set_field(&section.params, &mut self.fields, field, value);
+                let params = self
+                    .sections
+                    .iter()
+                    .map(|section| section.params.as_slice())
+                    .chain([self.header.as_slice()])
+                    .find(|params| params.iter().any(|param| param.key == field || param.unit_key() == Some(field)))
+                    .ok_or_else(|| FieldRefusal::Unknown.message(field))?;
+                return self.requests.set_field(params, &mut self.fields, field, value);
             }
         }
         Ok(())
