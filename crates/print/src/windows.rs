@@ -17,7 +17,10 @@ use std::io::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use winprint::printer::{DxgiPrintContextError, GdiPdfPrinter, GdiPdfPrinterError, JobStatus, PrinterDevice, WinPdfPrinter, WinPdfPrinterError};
-use winprint::ticket::document::{NS_PSK, OwnedName, PrintCapabilitiesDocument, PrintFeature, PrintTicketDocument, reader::ParsableXmlDocument as _};
+use winprint::ticket::document::{
+    NS_PSF, NS_PSK, OwnedName, ParameterDef, ParameterInit, PrintCapabilitiesDocument, PrintFeature, PrintTicketDocument, PropertyValue,
+    WithProperties as _, reader::ParsableXmlDocument as _,
+};
 use winprint::ticket::{
     FeatureOptionPack as _, FeatureOptionPackWithPredefined as _, PageMediaSize, PrintCapabilities, PrintTicket, PrintTicketBuilder,
 };
@@ -425,6 +428,59 @@ fn retry_monochrome(device: &PrinterDevice, validated: &PrintTicket) -> Option<P
     (converted.as_slice() == expected.as_bytes()).then_some(retry)
 }
 
+/// The custom paper options of the Print Schema, each with its width and height parameters: the
+/// standard one, and the one PostScript drivers offer.
+const CUSTOM_PAPERS: [(&str, &str, &str); 2] = [
+    ("CustomMediaSize", "PageMediaSizeMediaSizeWidth", "PageMediaSizeMediaSizeHeight"),
+    ("PSCustomMediaSize", "PageMediaSizePSWidth", "PageMediaSizePSHeight"),
+];
+
+fn is_custom_paper(media: &PageMediaSize) -> bool {
+    paper_identity(media).is_some_and(|(namespace, name)| namespace == NS_PSK && CUSTOM_PAPERS.iter().any(|(option, _, _)| name == *option))
+}
+
+/// A driver's custom paper for a sheet it doesn't list, or the limits it takes, in micrometres.
+enum CustomPaper {
+    Sized(PageMediaSize, (u32, u32)),
+    OutOfRange { min: (u32, u32), max: (u32, u32) },
+}
+
+/// The driver's custom paper option for a sheet of `short` × `long` micrometres, its width and
+/// height parameters set to the sheet's ([`ticket::custom_paper_sides`]). Each custom option the
+/// driver offers is tried in turn, so one whose limits the sheet is outside doesn't hide another
+/// that takes it; `OutOfRange` (with the first one's limits) only when none does. `None` when the
+/// driver offers no custom paper with readable limits.
+fn custom_paper(capabilities: &PrintCapabilities, short: u32, long: u32) -> Option<CustomPaper> {
+    let limit = |def: &ParameterDef, name: &str| {
+        def.get_property(name, Some(NS_PSF)).and_then(|p| p.value.as_ref()).and_then(PropertyValue::integer).and_then(|v| u32::try_from(v).ok())
+    };
+    let range = |name: &str| {
+        let def = capabilities.document.parameter_defs.iter().find(|d| d.name.local_name == name && d.name.namespace_ref() == Some(NS_PSK))?;
+        Some((limit(def, "MinValue")?, limit(def, "MaxValue")?))
+    };
+    let mut refused = None;
+    for (option, width_name, height_name) in CUSTOM_PAPERS {
+        let Some(mut media) = capabilities.page_media_sizes().find(|m| paper_identity(m) == Some((NS_PSK, option))) else { continue };
+        let (Some(widths), Some(heights)) = (range(width_name), range(height_name)) else { continue };
+        let Some((width, height)) = ticket::custom_paper_sides(widths, heights, short, long) else {
+            refused = refused.or(Some(CustomPaper::OutOfRange { min: (widths.0, heights.0), max: (widths.1, heights.1) }));
+            continue;
+        };
+        // Within limits the driver gave as `i32`, so both sides convert.
+        let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else { continue };
+        for (name, value) in [(width_name, w), (height_name, h)] {
+            let value = PropertyValue::Integer(value);
+            let parameters = media.parameters_mut();
+            match parameters.iter_mut().find(|p| p.name.local_name == name && p.name.namespace_ref() == Some(NS_PSK)) {
+                Some(p) => p.value = value,
+                None => parameters.push(ParameterInit { name: OwnedName::qualified(name, NS_PSK, Some("psk")), value }),
+            }
+        }
+        return Some(CustomPaper::Sized(media, (width, height)));
+    }
+    refused
+}
+
 fn driver_ticket(
     device: &PrinterDevice,
     job: &Job,
@@ -444,19 +500,45 @@ fn driver_ticket(
     let capabilities = PrintCapabilities { document: PrintCapabilitiesDocument::parse_from_bytes(&capabilities_xml).map_err(spool_error)? };
     let capabilities_xml = std::str::from_utf8(&capabilities_xml).map_err(spool_error)?;
     let medias: Vec<PageMediaSize> = capabilities.page_media_sizes().collect();
+    let mut custom = None;
     let media = if let Some(form) = form {
         Some(resolve_paper_form(&medias, form, device.name(), sheet, job.scaling)?)
     } else {
-        let papers: Vec<Paper<'_>> = medias
+        // A custom paper carries a placeholder size until one is set, so it never matches a sheet.
+        let listed: Vec<&PageMediaSize> = medias.iter().filter(|m| !is_custom_paper(m)).collect();
+        let papers: Vec<Paper<'_>> = listed
             .iter()
             .map(|m| {
                 let (width, height) = media_micrometres(m);
                 Paper { width, height, name: m.display_name(), keyword: paper_identity(m).is_some_and(|(namespace, _)| namespace == NS_PSK) }
             })
             .collect();
-        ticket::matching_paper(&papers, sheet.0, sheet.1).and_then(|i| medias.get(i))
+        let matched = ticket::matching_paper(&papers, sheet.0, sheet.1).and_then(|i| listed.get(i).copied());
+        // Exact size on a sheet the driver doesn't list: its custom paper, when it takes the sheet.
+        if matched.is_none() && job.scaling == Scaling::Exact {
+            let sides = ticket::micrometres(sheet.0.min(sheet.1)).zip(ticket::micrometres(sheet.0.max(sheet.1)));
+            match sides.and_then(|(short, long)| custom_paper(&capabilities, short, long)) {
+                Some(CustomPaper::Sized(m, size)) => custom = Some((m, size)),
+                Some(CustomPaper::OutOfRange { min, max }) => {
+                    let mm = |v: u32| f64::from(v) / 1000.0;
+                    return Err(spool_error(format!(
+                        "{} takes custom paper from {:.0} × {:.0} mm to {:.0} × {:.0} mm (either way round), not {:.0} × {:.0} mm; choose a paper size it has",
+                        device.name(),
+                        mm(min.0),
+                        mm(min.1),
+                        mm(max.0),
+                        mm(max.1),
+                        sheet.0.min(sheet.1) * 25.4 / 72.0,
+                        sheet.0.max(sheet.1) * 25.4 / 72.0
+                    )));
+                }
+                None => {}
+            }
+        }
+        matched
     };
     let wanted = match (media, job.scaling) {
+        _ if custom.is_some() => custom.as_ref().map(|(_, size)| *size),
         (Some(m), _) => {
             let size = media_micrometres(m);
             // INV-6: a driver that keeps one side of the paper metric in its DEVMODE extension
@@ -491,7 +573,7 @@ fn driver_ticket(
     };
     let requested = PrintTicket::from_xml(ticket::driver_xml(job, landscape, capabilities_xml)?);
     let mut document = PrintTicketDocument::parse_from_bytes(requested.get_xml()).map_err(spool_error)?;
-    if let Some(media) = media {
+    if let Some(media) = media.or(custom.as_ref().map(|(m, _)| m)) {
         let media_ticket: PrintTicket = media.clone().into();
         let media_document = PrintTicketDocument::parse_from_bytes(media_ticket.get_xml()).map_err(spool_error)?;
         document.features.extend(media_document.features);
@@ -531,7 +613,11 @@ fn driver_ticket(
     if let Some(form) = form {
         ticket::verify_paper_form(xml, &form.namespace, &form.name)?;
     }
-    let paper = ticket::verify_ticket(xml, wanted, landscape)?;
+    let paper = if let Some((_, size)) = &custom {
+        ticket::verify_custom_ticket(xml, *size, landscape)?
+    } else {
+        ticket::verify_ticket(xml, wanted, landscape)?
+    };
     // A media type, resolution or quality the driver replaced to resolve a conflict with the job's paper.
     let neutral_content_only = if let Some(chosen_xml) = &chosen_xml {
         ticket::verify_chosen_options(std::str::from_utf8(chosen_xml).map_err(spool_error)?, xml)?;
@@ -887,13 +973,28 @@ fn verify_dev_mode(
     landscape: bool,
     offers: Option<ticket::Offered>,
 ) -> Result<(), Error> {
+    let requested = PrintTicketDocument::parse_from_bytes(ticket.get_xml()).map_err(spool_error)?;
+    let custom = requested.features.iter().any(|feature| {
+        feature.name.local_name == "PageMediaSize"
+            && feature.name.namespace_ref() == Some(NS_PSK)
+            && feature.options.iter().any(|option| {
+                option
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.namespace_ref() == Some(NS_PSK) && CUSTOM_PAPERS.iter().any(|(option, _, _)| name.local_name == *option))
+            })
+    });
     let converted = {
         let _provider = print_ticket_provider();
         let dev_mode = ticket.to_dev_mode(device).map_err(spool_error)?;
         PrintTicket::from_dev_mode(device, &dev_mode).map_err(spool_error)?
     };
     let xml = std::str::from_utf8(converted.get_xml()).map_err(spool_error)?;
-    ticket::verify_ticket(xml, Some(paper), landscape)?;
+    if custom {
+        ticket::verify_custom_ticket(xml, paper, landscape)?;
+    } else {
+        ticket::verify_ticket(xml, Some(paper), landscape)?;
+    }
     if ticket::verify_job_options(xml, job, pages, offers.unwrap_or_default()).is_err() {
         ticket::verify_job_options(xml, job, pages, offers.unwrap_or_else(|| driver_offers(device)))?;
     }
@@ -939,6 +1040,45 @@ fn gdi_status(error: &GdiPdfPrinterError) -> Option<NativeStatus> {
 pub(crate) mod tests {
     use super::*;
     use craft_ui::testing::trial;
+
+    /// Synthetic Print Schema data; no installed queue, private settings or document is used.
+    #[trial]
+    fn a_custom_paper_gets_the_requested_dimensions_instead_of_its_placeholder() {
+        let xml = r#"<psf:PrintCapabilities version="1"
+            xmlns:psf="http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
+            xmlns:psk="http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+            <psf:Feature name="psk:PageMediaSize"><psf:Option name="psk:CustomMediaSize">
+              <psf:ScoredProperty name="psk:MediaSizeWidth"><psf:ParameterRef name="psk:PageMediaSizeMediaSizeWidth"/></psf:ScoredProperty>
+              <psf:ScoredProperty name="psk:MediaSizeHeight"><psf:ParameterRef name="psk:PageMediaSizeMediaSizeHeight"/></psf:ScoredProperty>
+            </psf:Option></psf:Feature>
+            <psf:ParameterDef name="psk:PageMediaSizeMediaSizeWidth">
+              <psf:Property name="psf:MinValue"><psf:Value xsi:type="xsd:integer">20000</psf:Value></psf:Property>
+              <psf:Property name="psf:MaxValue"><psf:Value xsi:type="xsd:integer">340000</psf:Value></psf:Property>
+              <psf:Property name="psf:DefaultValue"><psf:Value xsi:type="xsd:integer">20000</psf:Value></psf:Property>
+            </psf:ParameterDef>
+            <psf:ParameterDef name="psk:PageMediaSizeMediaSizeHeight">
+              <psf:Property name="psf:MinValue"><psf:Value xsi:type="xsd:integer">20000</psf:Value></psf:Property>
+              <psf:Property name="psf:MaxValue"><psf:Value xsi:type="xsd:integer">440000</psf:Value></psf:Property>
+              <psf:Property name="psf:DefaultValue"><psf:Value xsi:type="xsd:integer">20000</psf:Value></psf:Property>
+            </psf:ParameterDef></psf:PrintCapabilities>"#;
+        let capabilities = PrintCapabilities { document: PrintCapabilitiesDocument::parse_from_bytes(xml.as_bytes()).unwrap() };
+        let placeholder = capabilities.page_media_sizes().next().unwrap();
+        let expected = (297_000, 420_000);
+        assert_ne!(media_micrometres(&placeholder), expected);
+        let Some(CustomPaper::Sized(media, size)) = custom_paper(&capabilities, expected.0, expected.1) else {
+            panic!("the offered custom form takes A3");
+        };
+        assert_eq!(size, expected);
+        assert_eq!(media_micrometres(&media), expected);
+        let ticket: PrintTicket = media.into();
+        let document = PrintTicketDocument::parse_from_bytes(ticket.get_xml()).unwrap();
+        for (name, value) in [("PageMediaSizeMediaSizeWidth", expected.0), ("PageMediaSizeMediaSizeHeight", expected.1)] {
+            let selected = document.parameter_inits.iter().find(|p| p.name.local_name == name).unwrap();
+            assert_eq!(selected.value.integer(), Some(i32::try_from(value).unwrap()));
+        }
+        assert!(matches!(custom_paper(&capabilities, 400_000, 500_000), Some(CustomPaper::OutOfRange { .. })));
+    }
 
     /// Reads the named test queue and validates its Letter ticket through the driver. This
     /// leaves the device settings and job list unchanged.
